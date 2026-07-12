@@ -1,198 +1,293 @@
-# This is an example of an simple instrument.
-from math import pi, cos, sin
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Controller that overrides an instrument's FITS metadata with custom keys."""
+
+import datetime
+from math import cos, pi, sin
 
 from chimera.core.chimeraobject import ChimeraObject
-from chimera.core.exceptions import ObjectNotFoundException, ChimeraException
+from chimera.core.exceptions import ChimeraException, ObjectNotFoundException
+from chimera.util.coord import Coord
 from chimera.util.image import ImageUtil
-import datetime
 
 
 class Headers(ChimeraObject):
+    # This controller handles a single instrument at a time. If you need more,
+    # add more instances of this controller to chimera.config.
 
-    # Configuration.
-    #
-    #        This controller admits only one instrument to be controlled at time. If you need more, please add more
-    #    instances of this controller on chimera.config.
-    #
-
-    __config__ = {"camera": None,
-                  "dome": None,
-                  "focuser": None,
-                  "site": None,
-                  "telescope": None,
-                  "weatherstation": None}
+    __config__ = {
+        "camera": None,
+        "dome": None,
+        "focuser": None,
+        "site": None,
+        "telescope": None,
+        "weatherstation": None,
+    }
 
     def __init__(self):
         ChimeraObject.__init__(self)
 
     def __start__(self):
-        # Define a dictionary where each type of instrument is associated to one metadata function.
-        # This will be used on getMetadata()
-        self._metadata_function = {"camera": self.getMetadataCamera,
-                                   "dome": self.getMetadataDome,
-                                   "focuser": self.getMetadataFocuser,
-                                   "telescope": self.getMetadataTelescope,
-                                   "site": self.getMetadataSite,
-                                   "weatherstation": self.getMetadataWeatherStation,
-                                   }
-        # Get instrument type and location
+        # Map each instrument type to the metadata function used by get_metadata().
+        self._metadata_function = {
+            "camera": self.get_metadata_camera,
+            "dome": self.get_metadata_dome,
+            "focuser": self.get_metadata_focuser,
+            "telescope": self.get_metadata_telescope,
+            "site": self.get_metadata_site,
+            "weatherstation": self.get_metadata_weather_station,
+        }
+        # Get instrument type and location.
         self.instrument_type, self.instrument_location = self._get_instrument_name()
-        self.instrument = self.getInstument()
-        self.log.info("Overriding %s instrument metadata methods to the ones from %s" % (self.instrument_location,
-                                                                                         self.getLocation()))
-        # Set the instrument getMetadata location to this class.
-        self.instrument.setMetadataMethod(self.getLocation())
+        self.instrument = self.get_instrument()
+        self.log.info(
+            f"Overriding {self.instrument_location} instrument metadata methods "
+            f"to the ones from {self.get_location()}"
+        )
+        # Redirect the instrument's get_metadata to this controller.
+        self.instrument.set_metadata_method(self.get_location())
 
     def _get_instrument_name(self):
-        '''
-        This controller admits only one instrument to be controlled at time. If you need more, please add more
-        instances of this controller on chimera.config.
+        """
+        This controller handles a single instrument at a time. If you need
+        more, add more instances of this controller to chimera.config.
 
-        :return instrument_type: Type of the instrument. E.g. telescope, focuser, ...
-        :return instrument_location: Location of the instrument. E.g. /Telescope/0 or /FakeTelescope/fake
-        '''
-
-        # Get instrument locations
+        :return instrument_type: Type of the instrument, e.g. telescope, focuser.
+        :return instrument_location: Location of the instrument, e.g. /Telescope/0.
+        """
         keys = list(self.__config__.keys())
-        values = [self[k] for k in keys]
-        config_dict = dict(zip(keys, values))
-        instrument = [[k, v] for k, v in config_dict.iteritems() if v is not None]
+        config_dict = {k: self[k] for k in keys}
+        instrument = [[k, v] for k, v in config_dict.items() if v is not None]
 
-        # Check if there is more than one instrument on the configuration
+        # There must be exactly one instrument configured.
         if len(instrument) != 1:
-            self.log.error("Number of instruments different of one at %s: %s" % (self.getLocation(), instrument))
+            self.log.error(
+                f"Number of instruments different of one at {self.get_location()}: "
+                f"{instrument}"
+            )
             if len(instrument) > 1:
                 raise ChimeraException(
-                    "%s controller configuration must have only ONE type of instrument!" % self.getLocation())
-            else:
-                raise ChimeraException(
-                    "%s controller configuration must have at least ONE type of instrument!" % self.getLocation())
-        else:
-            return instrument[0][0], instrument[0][1]  # type, location
+                    f"{self.get_location()} controller configuration must have "
+                    "only ONE type of instrument!"
+                )
+            raise ChimeraException(
+                f"{self.get_location()} controller configuration must have "
+                "at least ONE type of instrument!"
+            )
+        return instrument[0][0], instrument[0][1]  # type, location
 
-    def getInstument(self):
-        '''
-        :return: Instrument class.
-        '''
+    def get_instrument(self):
+        """
+        :return: Instrument proxy, or False if it cannot be reached.
+        """
         try:
-            p = self.getManager().getProxy(self.instrument_location, lazy=True)
+            p = self.get_proxy(self.instrument_location)
             if not p.ping():
                 return False
-            else:
-                return p
+            return p
         except ObjectNotFoundException:
             return False
 
-    def getMetadata(self, request):
+    def get_metadata(self, request):
         return self._metadata_function[self.instrument_type](request)
 
+    # ---- metadata functions ----
 
-    #### METADATA FUNCTIONS ####
-
-    def getMetadataCamera(self, request):
-        '''
-        Returns the modified metadata for a camera instrument.
-        '''
+    def get_metadata_camera(self, request):
+        """Custom metadata for a camera instrument."""
         extra_header_info = self.instrument.get_extra_header_info()
-        md = [('DATE-OBS', ImageUtil.formatDate(extra_header_info.get("frame_start_time",
-                                                                                        datetime.datetime.utcnow())),
-               'Custom. Date exposure started'),
-              ("EXPTIME", float(request['exptime']), "Custom. exposure time in seconds"),
-              ('IMAGETYP', request['type'].strip(), 'Custom. Image type'),
-              ('SHUTTER', str(request['shutter']), 'Custom. Requested shutter state'),
-              ('INSTRUME', str(self.instrument['camera_model']), 'Custom. Name of instrument'),
-              ('CCD',    str(self.instrument['ccd_model']), 'Custom. CCD Model'),
-              ('CCD_DIMX', self.instrument.getPhysicalSize()[0], 'Custom. CCD X Dimension Size'),
-              ('CCD_DIMY', self.instrument.getPhysicalSize()[1], 'Custom. CCD Y Dimension Size'),
-              ('CCDPXSZX', self.instrument.getPixelSize()[0], 'Custom. CCD X Pixel Size [micrometer]'),
-              ('CCDPXSZY', self.instrument.getPixelSize()[1], 'Custom. CCD Y Pixel Size [micrometer]')]
+        md = [
+            (
+                "DATE-OBS",
+                ImageUtil.format_date(
+                    extra_header_info.get(
+                        "frame_start_time", datetime.datetime.now(datetime.UTC)
+                    )
+                ),
+                "Custom. Date exposure started",
+            ),
+            ("EXPTIME", float(request["exptime"]), "Custom. exposure time in seconds"),
+            ("IMAGETYP", request["type"].strip(), "Custom. Image type"),
+            ("SHUTTER", str(request["shutter"]), "Custom. Requested shutter state"),
+            (
+                "INSTRUME",
+                str(self.instrument["camera_model"]),
+                "Custom. Name of instrument",
+            ),
+            ("CCD", str(self.instrument["ccd_model"]), "Custom. CCD Model"),
+            (
+                "CCD_DIMX",
+                self.instrument.get_physical_size()[0],
+                "Custom. CCD X Dimension Size",
+            ),
+            (
+                "CCD_DIMY",
+                self.instrument.get_physical_size()[1],
+                "Custom. CCD Y Dimension Size",
+            ),
+            (
+                "CCDPXSZX",
+                self.instrument.get_pixel_size()[0],
+                "Custom. CCD X Pixel Size [micrometer]",
+            ),
+            (
+                "CCDPXSZY",
+                self.instrument.get_pixel_size()[1],
+                "Custom. CCD Y Pixel Size [micrometer]",
+            ),
+        ]
 
         if "frame_temperature" in extra_header_info.keys():
-              md += [('CCD-TEMP', extra_header_info["frame_temperature"],
-                      'Custom. CCD Temperature at Exposure Start [deg. C]')]
+            md += [
+                (
+                    "CCD-TEMP",
+                    extra_header_info["frame_temperature"],
+                    "Custom. CCD Temperature at Exposure Start [deg. C]",
+                )
+            ]
 
         focal_length = self.instrument["telescope_focal_length"]
-        if focal_length is not None:  # If there is no telescope_focal_length defined, don't store WCS
-            mode, binning, top, left, width, height = self.instrument._getReadoutModeInfo(request["binning"], request["window"])
-            binFactor = extra_header_info.get("binning_factor", 1.0)
-            pix_w, pix_h = self.instrument.getPixelSize()
-            focal_length = self.instrument["telescope_focal_length"]
+        if focal_length is not None:  # without a focal length we cannot store WCS
+            mode, binning, top, left, width, height = (
+                self.instrument._get_readout_mode_info(
+                    request["binning"], request["window"]
+                )
+            )
+            bin_factor = extra_header_info.get("binning_factor", 1.0)
+            pix_w, pix_h = self.instrument.get_pixel_size()
 
-            scale_x = binFactor * (((180 / pi) / focal_length) * (pix_w * 0.001))
-            scale_y = binFactor * (((180 / pi) / focal_length) * (pix_h * 0.001))
+            scale_x = bin_factor * (((180 / pi) / focal_length) * (pix_w * 0.001))
+            scale_y = bin_factor * (((180 / pi) / focal_length) * (pix_h * 0.001))
 
-            full_width, full_height = self.instrument.getPhysicalSize()
-            CRPIX1 = ((int(full_width / 2.0)) - left) - 1
-            CRPIX2 = ((int(full_height / 2.0)) - top) - 1
+            full_width, full_height = self.instrument.get_physical_size()
+            crpix1 = (int(full_width / 2.0) - left) - 1
+            crpix2 = (int(full_height / 2.0) - top) - 1
+            rotation = self.instrument["rotation"] * pi / 180.0
 
-            # Adding WCS coordinates according to FITS standard.
+            # Adding WCS coordinates according to the FITS standard.
             # Quick sheet: http://www.astro.iag.usp.br/~moser/notes/GAi_FITSimgs.html
-            # http://adsabs.harvard.edu/abs/2002A%26A...395.1061G
-            # http://adsabs.harvard.edu/abs/2002A%26A...395.1077C
-            md += [("CRPIX1", CRPIX1, "Custom. coordinate system reference pixel"),
-                   ("CRPIX2", CRPIX2, "Custom. coordinate system reference pixel"),
-                   ("CD1_1",  scale_x * cos(self.instrument["rotation"]*pi/180.), "Custom. transformation matrix element (1,1)"),
-                   ("CD1_2", -scale_y * sin(self.instrument["rotation"]*pi/180.), "Custom. transformation matrix element (1,2)"),
-                   ("CD2_1", scale_x * sin(self.instrument["rotation"]*pi/180.), "Custom. transformation matrix element (2,1)"),
-                   ("CD2_2", scale_y * cos(self.instrument["rotation"]*pi/180.), "Custom. transformation matrix element (2,2)")]
+            md += [
+                ("CRPIX1", crpix1, "Custom. coordinate system reference pixel"),
+                ("CRPIX2", crpix2, "Custom. coordinate system reference pixel"),
+                (
+                    "CD1_1",
+                    scale_x * cos(rotation),
+                    "Custom. transformation matrix element (1,1)",
+                ),
+                (
+                    "CD1_2",
+                    -scale_y * sin(rotation),
+                    "Custom. transformation matrix element (1,2)",
+                ),
+                (
+                    "CD2_1",
+                    scale_x * sin(rotation),
+                    "Custom. transformation matrix element (2,1)",
+                ),
+                (
+                    "CD2_2",
+                    scale_y * cos(rotation),
+                    "Custom. transformation matrix element (2,2)",
+                ),
+            ]
 
         return md
 
+    def get_metadata_focuser(self, request):
+        """Custom metadata for a focuser instrument."""
+        return [
+            ("FOCUSER", str(self.instrument["model"]), "Custom. Focuser Model."),
+            (
+                "FOCUS",
+                self.instrument.get_position(),
+                "Custom. Focuser position used for this observation.",
+            ),
+        ]
 
-    def getMetadataFocuser(self, request):
-        '''
-        Returns the modified metadata for a focuser instrument.
-        '''
-        return [('FOCUSER', str(self.instrument['model']), 'Custom. Focuser Model.'),
-                ('FOCUS', self.instrument.getPosition(), 'Custom. Focuser position used for this observation.')]
-                # ('FOCUSTEM', self.focuser.getTemperature(), 'Focuser Temperature at Exposure End [deg. C]']
+    def get_metadata_dome(self, request):
+        """Custom metadata for a dome instrument."""
+        slit = "Open" if self.instrument.is_slit_open() else "Closed"
+        return [
+            ("DOME_MDL", str(self.instrument["model"]), "Custom. Dome Model"),
+            ("DOME_TYP", str(self.instrument["style"]), "Custom. Dome Type"),
+            (
+                "DOME_TRK",
+                str(self.instrument["mode"]),
+                "Custom. Dome Tracking/Standing",
+            ),
+            ("DOME_SLT", str(slit), "Custom. Dome slit status"),
+        ]
 
-    def getMetadataDome(self, request):
-        '''
-        Returns the modified metadata for a dome instrument.
-        '''
-        if self.instrument.isSlitOpen():
-            slit = 'Open'
-        else:
-            slit = 'Closed'
+    def get_metadata_telescope(self, request):
+        """Custom metadata for a telescope instrument."""
+        ra, dec = self.instrument.get_position_ra_dec()
+        alt, az = self.instrument.get_position_alt_az()
+        target_ra, target_dec, _epoch = self.instrument.get_target_ra_dec()
+        return [
+            ("TELESCOP", self.instrument["model"], "Custom. Telescope Model"),
+            ("OPTICS", self.instrument["optics"], "Custom. Telescope Optics Type"),
+            ("MOUNT", self.instrument["mount"], "Custom. Telescope Mount Type"),
+            (
+                "APERTURE",
+                self.instrument["aperture"],
+                "Custom. Telescope aperture [mm]",
+            ),
+            (
+                "F_LENGTH",
+                self.instrument["focal_length"],
+                "Custom. Telescope focal length [mm]",
+            ),
+            (
+                "F_REDUCT",
+                self.instrument["focal_reduction"],
+                "Custom. Telescope focal reduction",
+            ),
+            (
+                "RA",
+                str(Coord.from_h(ra).to_hms()),
+                "Custom. Right ascension of the observed object",
+            ),
+            (
+                "DEC",
+                str(Coord.from_d(dec).to_dms()),
+                "Custom. Declination of the observed object",
+            ),
+            ("EQUINOX", 2000.0, "Custom. coordinate epoch"),
+            (
+                "ALT",
+                str(Coord.from_d(alt).to_dms()),
+                "Custom. Altitude of the observed object",
+            ),
+            (
+                "AZ",
+                str(Coord.from_d(az).to_dms()),
+                "Custom. Azimuth of the observed object",
+            ),
+            ("WCSAXES", 2, "Custom. wcs dimensionality"),
+            ("RADESYS", "ICRS", "Custom. frame of reference"),
+            (
+                "CRVAL1",
+                Coord.from_h(target_ra).deg,
+                "Custom. coordinate system value at reference pixel",
+            ),
+            (
+                "CRVAL2",
+                Coord.from_d(target_dec).deg,
+                "Custom. coordinate system value at reference pixel",
+            ),
+            ("CTYPE1", "RA---TAN", "Custom. name of the coordinate axis"),
+            ("CTYPE2", "DEC--TAN", "Custom. name of the coordinate axis"),
+            ("CUNIT1", "deg", "Custom. units of coordinate value"),
+            ("CUNIT2", "deg", "Custom. units of coordinate value"),
+        ]
 
-        return [('DOME_MDL', str(self.instrument['model']), 'Custom. Dome Model'),
-                ('DOME_TYP', str(self.instrument['style']), 'Custom. Dome Type'),
-                ('DOME_TRK', str(self.instrument['mode']), 'Custom. Dome Tracking/Standing'),
-                ('DOME_SLT', str(slit), 'Custom. Dome slit status')]
+    def get_metadata_weather_station(self, request):
+        return []  # FIXME
 
-    def getMetadataTelescope(self, request):
-        '''
-        Returns the modified metadata for a telescope instrument.
-        '''
-        return [('TELESCOP', self.instrument['model'], 'Custom. Telescope Model'),
-                ('OPTICS',   self.instrument['optics'], 'Custom. Telescope Optics Type'),
-                ('MOUNT', self.instrument['mount'], 'Custom. Telescope Mount Type'),
-                ('APERTURE', self.instrument['aperture'], 'Custom. Telescope aperture size [mm]'),
-                ('F_LENGTH', self.instrument['focal_length'], 'Custom. Telescope focal length [mm]'),
-                ('F_REDUCT', self.instrument['focal_reduction'], 'Custom. Telescope focal reduction'),
-                # TODO: Convert coordinates to proper equinox
-                # TODO: How to get ra,dec at start of exposure (not end)
-                ('RA', self.instrument.getRa().toHMS().__str__(), 'Custom. Right ascension of the observed object'),
-                ('DEC', self.instrument.getDec().toDMS().__str__(), 'Custom. Declination of the observed object'),
-                ("EQUINOX", 2000.0, "Custom. coordinate epoch"),
-                ('ALT', self.instrument.getAlt().toDMS().__str__(), 'Custom. Altitude of the observed object'),
-                ('AZ', self.instrument.getAz().toDMS().__str__(), 'Custom. Azimuth of the observed object'),
-                ("WCSAXES", 2, "Custom. wcs dimensionality"),
-                ("RADESYS", "ICRS", "Custom. frame of reference"),
-                ("CRVAL1", self.instrument.getTargetRaDec().ra.D, "Custom. coordinate system value at reference pixel"),
-                ("CRVAL2", self.instrument.getTargetRaDec().dec.D, "Custom. coordinate system value at reference pixel"),
-                ("CTYPE1", 'RA---TAN', "Custom. name of the coordinate axis"),
-                ("CTYPE2", 'DEC--TAN', "Custom. name of the coordinate axis"),
-                ("CUNIT1", 'deg', "Custom. units of coordinate value"),
-                ("CUNIT2", 'deg', "Custom. units of coordinate value")]
-
-
-    def getMetadataWeatherStation(self, request):
-        return []  #FIXME
-
-    def getMetadataSite(self, request):
-        return [('SITE', self.instrument['name'], 'Custom. Site name (in config)'),
-                ('LATITUDE', str(self.instrument['latitude']), 'Custom. Site latitude'),
-                ('LONGITUD', str(self.instrument['longitude']), 'Custom. Site longitude'),
-                ('ALTITUDE', str(self.instrument['altitude']), 'Custom. Site altitude')]
+    def get_metadata_site(self, request):
+        return [
+            ("SITE", self.instrument["name"], "Custom. Site name (in config)"),
+            ("LATITUDE", str(self.instrument["latitude"]), "Custom. Site latitude"),
+            ("LONGITUD", str(self.instrument["longitude"]), "Custom. Site longitude"),
+            ("ALTITUDE", str(self.instrument["altitude"]), "Custom. Site altitude"),
+        ]
