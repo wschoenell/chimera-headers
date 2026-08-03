@@ -211,8 +211,9 @@ class Headers(ChimeraObject):
             ("DOME_MDL", str(self.instrument["model"]), "Custom. Dome Model"),
             ("DOME_TYP", str(self.instrument["style"]), "Custom. Dome Type"),
             (
+                # live state; instrument["mode"] is only the startup option
                 "DOME_TRK",
-                str(self.instrument["mode"]),
+                str(self.instrument.get_mode()),
                 "Custom. Dome Tracking/Standing",
             ),
             ("DOME_SLT", str(slit), "Custom. Dome slit status"),
