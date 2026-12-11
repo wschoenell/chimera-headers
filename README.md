@@ -34,6 +34,19 @@ Configure exactly one instrument key (`camera`, `dome`, `focuser`, `site`,
 `telescope`, or `weatherstation`) per controller instance; add more instances
 to customize headers for more instruments.
 
+The controller is a starting point for site-specific headers: each override
+writes the same cards as chimera's default metadata for that instrument, with
+`Custom.` in front of every comment, so a fork can change or add cards in one
+place. It differs from the defaults in two places on purpose:
+
+- the telescope's CRVAL1/CRVAL2 come from the slew target, not the current
+  position;
+- the camera always writes DATE-OBS, falling back to the current UTC time when
+  the camera did not record a frame start time.
+
+Stopping or removing the controller hands the instrument back its default
+metadata.
+
 
 ## Development
 

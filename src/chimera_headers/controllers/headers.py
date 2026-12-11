@@ -6,9 +6,91 @@ import datetime
 from math import cos, pi, sin
 
 from chimera.core.chimeraobject import ChimeraObject
-from chimera.core.exceptions import ChimeraException, ObjectNotFoundException
+from chimera.core.exceptions import ChimeraException
 from chimera.util.coord import Coord
 from chimera.util.image import ImageUtil
+from chimera.util.position import airmass
+
+# (feature, card, reading, units key or None, comment), in core's order
+WEATHER_CARDS = [
+    (
+        "WeatherTemperature",
+        "ENVTEM",
+        "temperature",
+        "temperature",
+        "Weather station temperature",
+    ),
+    (
+        "WeatherTemperature",
+        "ENVDEW",
+        "dew_point",
+        "dew_point",
+        "Weather station dew point",
+    ),
+    (
+        "WeatherHumidity",
+        "ENVHUM",
+        "humidity",
+        "humidity",
+        "Weather station relative humidity",
+    ),
+    ("WeatherWind", "ENVWIN", "wind_speed", "wind_speed", "Weather station wind speed"),
+    (
+        "WeatherWind",
+        "ENVDIR",
+        "wind_direction",
+        "wind_direction",
+        "Weather station wind direction",
+    ),
+    (
+        "WeatherPressure",
+        "ENVPRE",
+        "pressure",
+        "pressure",
+        "Weather station air pressure",
+    ),
+    (
+        "WeatherTransparency",
+        "ENVSKT",
+        "sky_transparency",
+        "sky_transparency",
+        "Weather station Sky Transparency",
+    ),
+    (
+        "WeatherSafety",
+        "ENVSAFE",
+        "is_safe_to_open",
+        None,
+        "Weather station safe to open flag",
+    ),
+    ("WeatherSeeing", "SEEING", "seeing", "seeing", "Seeing measurement"),
+    (
+        "WeatherSeeing",
+        "SEEINGZ",
+        "seeing_at_zenith",
+        "seeing_at_zenith",
+        "Seeing at zenith",
+    ),
+    ("WeatherSeeing", "SEEFLUX", "flux", "flux", "Flux from seeing source"),
+    ("WeatherSeeing", "SEEAIRM", "airmass", None, "Airmass of seeing source"),
+]
+
+
+def window_origin(window):
+    """(left, top) of a "x1:x2,y1:y2" window, 1-based and inclusive like core's."""
+    if window is None:
+        return 0, 0
+    xx, yy = window.split(",")
+    x1, x2 = (int(v) for v in xx.strip().split(":"))
+    y1, y2 = (int(v) for v in yy.strip().split(":"))
+    return min(x1, x2) - 1, min(y1, y2) - 1
+
+
+def date_obs(value):
+    # over the bus a datetime arrives as its ISO string
+    if isinstance(value, str):
+        value = datetime.datetime.fromisoformat(value)
+    return ImageUtil.format_date(value)
 
 
 class Headers(ChimeraObject):
@@ -26,6 +108,7 @@ class Headers(ChimeraObject):
 
     def __init__(self):
         ChimeraObject.__init__(self)
+        self.instrument = None
 
     def __start__(self):
         # Map each instrument type to the metadata function used by get_metadata().
@@ -46,6 +129,17 @@ class Headers(ChimeraObject):
         )
         # Redirect the instrument's get_metadata to this controller.
         self.instrument.set_metadata_method(self.get_location())
+
+    def __stop__(self):
+        # the instrument would otherwise keep calling a controller that is gone
+        if self.instrument is None:
+            return
+        try:
+            self.instrument.set_metadata_method(None)
+        except Exception:
+            self.log.exception(
+                f"Could not restore {self.instrument_location} default metadata."
+            )
 
     def _get_instrument_name(self):
         """
@@ -78,15 +172,15 @@ class Headers(ChimeraObject):
 
     def get_instrument(self):
         """
-        :return: Instrument proxy, or False if it cannot be reached.
+        :return: Instrument proxy.
+        :raises ChimeraException: when the instrument does not answer.
         """
-        try:
-            p = self.get_proxy(self.instrument_location)
-            if not p.ping():
-                return False
-            return p
-        except ObjectNotFoundException:
-            return False
+        proxy = self.get_proxy(self.instrument_location)
+        if not proxy.ping():
+            raise ChimeraException(
+                f"{self.get_location()}: {self.instrument_location} is not reachable"
+            )
+        return proxy
 
     def get_metadata(self, request):
         return self._metadata_function[self.instrument_type](request)
@@ -96,10 +190,12 @@ class Headers(ChimeraObject):
     def get_metadata_camera(self, request):
         """Custom metadata for a camera instrument."""
         extra_header_info = self.instrument.get_extra_header_info()
+        physical_size = self.instrument.get_physical_size()
+        pixel_size = self.instrument.get_pixel_size()
         md = [
             (
                 "DATE-OBS",
-                ImageUtil.format_date(
+                date_obs(
                     extra_header_info.get(
                         "frame_start_time", datetime.datetime.now(datetime.UTC)
                     )
@@ -115,27 +211,20 @@ class Headers(ChimeraObject):
                 "Custom. Name of instrument",
             ),
             ("CCD", str(self.instrument["ccd_model"]), "Custom. CCD Model"),
-            (
-                "CCD_DIMX",
-                self.instrument.get_physical_size()[0],
-                "Custom. CCD X Dimension Size",
-            ),
-            (
-                "CCD_DIMY",
-                self.instrument.get_physical_size()[1],
-                "Custom. CCD Y Dimension Size",
-            ),
-            (
-                "CCDPXSZX",
-                self.instrument.get_pixel_size()[0],
-                "Custom. CCD X Pixel Size [micrometer]",
-            ),
-            (
-                "CCDPXSZY",
-                self.instrument.get_pixel_size()[1],
-                "Custom. CCD Y Pixel Size [micrometer]",
-            ),
+            ("CCD_DIMX", physical_size[0], "Custom. CCD X Dimension Size"),
+            ("CCD_DIMY", physical_size[1], "Custom. CCD Y Dimension Size"),
+            ("CCDPXSZX", pixel_size[0], "Custom. CCD X Pixel Size [micrometer]"),
+            ("CCDPXSZY", pixel_size[1], "Custom. CCD Y Pixel Size [micrometer]"),
         ]
+
+        if request["window"] is not None:
+            md += [
+                (
+                    "DETSEC",
+                    request["window"],
+                    "Custom. Detector coodinates of the image",
+                )
+            ]
 
         if "frame_temperature" in extra_header_info.keys():
             md += [
@@ -146,20 +235,21 @@ class Headers(ChimeraObject):
                 )
             ]
 
+        binning = request["binning"] or "1x1"
+        md += [("CCDSUM", binning.replace("x", " "), "Custom. CCD on-chip summing")]
+
         focal_length = self.instrument["telescope_focal_length"]
         if focal_length is not None:  # without a focal length we cannot store WCS
-            mode, binning, top, left, width, height = (
-                self.instrument._get_readout_mode_info(
-                    request["binning"], request["window"]
-                )
-            )
+            # parsed here: the camera's readout-mode helper returns objects the
+            # bus cannot carry
+            left, top = window_origin(request["window"])
             bin_factor = extra_header_info.get("binning_factor", 1.0)
-            pix_w, pix_h = self.instrument.get_pixel_size()
+            pix_w, pix_h = pixel_size
 
             scale_x = bin_factor * (((180 / pi) / focal_length) * (pix_w * 0.001))
             scale_y = bin_factor * (((180 / pi) / focal_length) * (pix_h * 0.001))
 
-            full_width, full_height = self.instrument.get_physical_size()
+            full_width, full_height = physical_size
             crpix1 = (int(full_width / 2.0) - left) - 1
             crpix2 = (int(full_height / 2.0) - top) - 1
             rotation = self.instrument["rotation"] * pi / 180.0
@@ -195,7 +285,7 @@ class Headers(ChimeraObject):
 
     def get_metadata_focuser(self, request):
         """Custom metadata for a focuser instrument."""
-        return [
+        md = [
             ("FOCUSER", str(self.instrument["model"]), "Custom. Focuser Model."),
             (
                 "FOCUS",
@@ -203,11 +293,24 @@ class Headers(ChimeraObject):
                 "Custom. Focuser position used for this observation.",
             ),
         ]
+        try:
+            md += [
+                (
+                    "FOCUSTEM",
+                    self.instrument.get_temperature(),
+                    "Custom. Focuser Temperature at Exposure End [deg. C]",
+                )
+            ]
+        except Exception:
+            # most focusers have no sensor; over the bus that is not a
+            # NotImplementedError any more
+            pass
+        return md
 
     def get_metadata_dome(self, request):
         """Custom metadata for a dome instrument."""
         slit = "Open" if self.instrument.is_slit_open() else "Closed"
-        return [
+        md = [
             ("DOME_MDL", str(self.instrument["model"]), "Custom. Dome Model"),
             ("DOME_TYP", str(self.instrument["style"]), "Custom. Dome Type"),
             (
@@ -218,12 +321,26 @@ class Headers(ChimeraObject):
             ),
             ("DOME_SLT", str(slit), "Custom. Dome slit status"),
         ]
+        if self.instrument.features("DomeFlap"):
+            flap = "Open" if self.instrument.is_flap_open() else "Closed"
+            md += [("DOME_FLP", flap, "Custom. Dome flap status")]
+        if self.instrument.features("DomeWindScreen"):
+            md += [
+                (
+                    "DOME_WSC",
+                    f"{self.instrument.get_wind_screen_alt():.2f}",
+                    "Custom. Dome wind screen altitude",
+                )
+            ]
+        return md
 
     def get_metadata_telescope(self, request):
         """Custom metadata for a telescope instrument."""
         ra, dec = self.instrument.get_position_ra_dec()
         alt, az = self.instrument.get_position_alt_az()
-        target_ra, target_dec, _epoch = self.instrument.get_target_ra_dec()
+        # the interface promises (ra, dec, epoch), most drivers return (ra, dec)
+        target = self.instrument.get_target_ra_dec()
+        target_ra, target_dec = target[0], target[1]
         return [
             ("TELESCOP", self.instrument["model"], "Custom. Telescope Model"),
             ("OPTICS", self.instrument["optics"], "Custom. Telescope Optics Type"),
@@ -264,6 +381,7 @@ class Headers(ChimeraObject):
                 str(Coord.from_d(az).to_dms()),
                 "Custom. Azimuth of the observed object",
             ),
+            ("AIRMASS", airmass(alt), "Custom. Airmass of the observed object"),
             ("WCSAXES", 2, "Custom. wcs dimensionality"),
             ("RADESYS", "ICRS", "Custom. frame of reference"),
             (
@@ -283,12 +401,44 @@ class Headers(ChimeraObject):
         ]
 
     def get_metadata_weather_station(self, request):
-        return []  # FIXME
+        """Custom metadata for a weather station, the same cards as core's."""
+        station = self.instrument
+        units = station.get_units(None)
+        md = [
+            ("ENVMOD", str(station["model"]), "Custom. Weather station Model"),
+            (
+                "ENVDATE",
+                station.get_last_measurement_time(),
+                "Custom. Weather station measurement date/time",
+            ),
+        ]
+        features = {}
+        for feature, card, reading, unit, comment in WEATHER_CARDS:
+            if feature not in features:
+                features[feature] = station.features(feature)
+            if not features[feature]:
+                continue
+            value = getattr(station, reading)()
+            if isinstance(value, float):
+                value = round(value, 2)
+            prefix = f"[{units[unit]}] " if unit else ""
+            md += [(card, value, f"Custom. {prefix}{comment}")]
+        return md
 
     def get_metadata_site(self, request):
+        """Custom metadata for the site, from the float accessors the bus can carry."""
+        site = self.instrument
         return [
-            ("SITE", self.instrument["name"], "Custom. Site name (in config)"),
-            ("LATITUDE", str(self.instrument["latitude"]), "Custom. Site latitude"),
-            ("LONGITUD", str(self.instrument["longitude"]), "Custom. Site longitude"),
-            ("ALTITUDE", str(self.instrument["altitude"]), "Custom. Site altitude"),
+            ("SITE", site["name"], "Custom. Site name (in config)"),
+            (
+                "LATITUDE",
+                str(Coord.from_d(site.latitude_in_degs()).to_dms()),
+                "Custom. Site latitude",
+            ),
+            (
+                "LONGITUD",
+                str(Coord.from_d(site.longitude_in_degs()).to_dms()),
+                "Custom. Site longitude",
+            ),
+            ("ALTITUDE", f"{site.altitude_in_m():g}", "Custom. Site altitude"),
         ]
